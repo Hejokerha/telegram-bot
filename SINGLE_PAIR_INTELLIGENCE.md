@@ -12,7 +12,10 @@ implementation and activation.
 - Package: `single_pair_intelligence/`, standard library only (Python 3.10+).
 - Quote hook runs only after a real `quotes/stream` tick is accepted.
 - OHLC hooks capture completed `history/load` and owner-extension M1 responses.
-- Scheduler `single_pair_intelligence` runs every two seconds independently.
+- Worker `single_pair_intelligence` runs every two seconds independently on the
+  web application's event loop, using a sender-only Telegram client. It never
+  calls `getUpdates` or starts a second polling Application, and does not wait
+  for the legacy polling bot's initialization or conflict recovery.
 - SQLite working archive, configuration, forecasts, signals and outbox are SPI-owned.
   Durable Firebase state is isolated under `single_pair_intelligence_v1`.
 - No Octopus/Firebase strategy state, copy bus, existing channel, or extension

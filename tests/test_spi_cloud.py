@@ -1,6 +1,7 @@
 """Durability/lease tests against an in-memory Firebase contract (no network)."""
 import copy
 import asyncio
+import ast
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -147,6 +148,38 @@ class CloudTests(unittest.TestCase):
 
 
 class DeploymentLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_metadata_refresh_uses_existing_sender_without_consuming_history_budget(self):
+        source=(Path(__file__).resolve().parents[1]/"main.py").read_text(encoding="utf-8")
+        cls=next(n for n in ast.parse(source).body if isinstance(n,ast.ClassDef) and n.name=="QuotexOTCLiveFeed")
+        node=next(n for n in cls.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="_history_hydration_worker")
+        fake_asyncio=SimpleNamespace(CancelledError=asyncio.CancelledError,sleep=AsyncMock(side_effect=asyncio.CancelledError))
+        ns={"asyncio":fake_asyncio,"time_module":SimpleNamespace(monotonic=lambda:120),
+            "logger":SimpleNamespace(warning=lambda *a:None)}
+        exec(compile(ast.Module(body=[node],type_ignores=[]),"metadata-test","exec"),ns)
+        feed=SimpleNamespace(connected=True,lock=threading.Lock(),_spi_metadata_refresh_requested=True,
+            history_hydration_requested=set(),history_hydration_attempts={},history_hydration_sent=0,
+            history_payload_seen=0,history_hydration_requested_at={},_send_event_async=AsyncMock())
+        with self.assertRaises(asyncio.CancelledError):
+            await ns["_history_hydration_worker"](feed,"offline-ws")
+        feed._send_event_async.assert_awaited_once_with("offline-ws","instruments/list",[])
+        self.assertEqual(feed.history_hydration_sent,0)
+
+    async def test_independent_worker_uses_sender_client_without_polling(self):
+        seen=[]
+        class Sender:
+            def __init__(self,token):
+                seen.append(("token_configured",bool(token)))
+            async def __aenter__(self):
+                seen.append(("initialized",True))
+                return self
+            async def __aexit__(self,*args):
+                seen.append(("closed",True))
+        with patch.object(runtime,"job",AsyncMock(side_effect=asyncio.CancelledError)) as job:
+            with self.assertRaises(asyncio.CancelledError):
+                await runtime.run_worker({"BOT_TOKEN":"offline-fixture"},bot_factory=Sender)
+            self.assertEqual(job.await_count,1)
+        self.assertEqual(seen,[("token_configured",True),("initialized",True),("closed",True)])
+
     async def test_job_restores_verifies_channel_announces_once_and_stays_paper_only(self):
         with tempfile.TemporaryDirectory() as folder:
             e=Engine(Path(folder)/"spi.sqlite3")

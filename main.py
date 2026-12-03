@@ -1184,7 +1184,7 @@ BOT_RELEASE_VERSION = "v0.86"
 # v1.12 keeps the versioned signal contract and makes OTC Edge transport-aware:
 # a fresh authenticated Android REST poll is a valid online execution transport,
 # so OTC Edge no longer requires the Chrome extension to be connected.
-COPY_SERVER_VERSION = "1.50.0"
+COPY_SERVER_VERSION = "1.50.1"
 # The published Firebase APK is build 122. Older Render environment values
 # must not make the in-app update notice point users at an obsolete release.
 MOBILE_APP_LATEST_BUILD = max(122, int(os.getenv("MOBILE_APP_LATEST_BUILD", "122")))
@@ -5690,11 +5690,6 @@ def spi_record_m1_history(symbol, bars):
         logger.debug("SPI historical capture unavailable", exc_info=True)
 
 
-async def single_pair_intelligence_job(context):
-    from single_pair_intelligence.runtime import job
-    await job(context, globals())
-
-
 async def single_pair_intelligence_command(update, context):
     from single_pair_intelligence.runtime import command
     await command(update, context, globals())
@@ -5839,6 +5834,11 @@ class QuotexOTCLiveFeed:
         except Exception as e:
             logger.debug("Could not queue M1 history for %s: %s", symbol, e)
             return False
+
+    def request_spi_metadata_refresh(self):
+        """Read-only SPI request, dispatched by the existing single-reader sender."""
+        with self.lock:
+            self._spi_metadata_refresh_requested = True
 
     def m1_history_status(self, symbols: list[str], min_candles: int = 30) -> dict:
         """Small, lock-safe readiness summary for strategy diagnostics."""
@@ -6634,7 +6634,13 @@ class QuotexOTCLiveFeed:
         try:
             while self.connected:
                 now_mono = time_module.monotonic()
+                refresh_metadata = False
                 with self.lock:
+                    if (getattr(self, "_spi_metadata_refresh_requested", False)
+                            and now_mono - getattr(self, "_spi_metadata_sent_at", 0) >= 60):
+                        self._spi_metadata_refresh_requested = False
+                        self._spi_metadata_sent_at = now_mono
+                        refresh_metadata = True
                     pending = [
                         symbol for symbol in self.history_hydration_requested
                         if not self._has_recent_closed_m1_locked(symbol, 18)
@@ -6643,6 +6649,11 @@ class QuotexOTCLiveFeed:
                         and now_mono - float(self.history_hydration_requested_at.get(symbol, 0.0) or 0.0)
                         >= (120.0 if self.history_hydration_requested_at.get(symbol) else 0.0)
                     ]
+                if refresh_metadata:
+                    try:
+                        await self._send_event_async(ws, "instruments/list", [])
+                    except Exception:
+                        logger.warning("SPI instrument metadata refresh failed; new SPI signals remain guarded")
                 if not pending:
                     await asyncio.sleep(0.35)
                     continue
@@ -34277,12 +34288,6 @@ def run_telegram_bot_only():
 
     job_queue = app.job_queue
 
-    # SPI owns its archive, strategy state and channel. It has no copy/execution bus.
-    job_queue.run_repeating(
-        _scheduler_singleflight(single_pair_intelligence_job, "single_pair_intelligence"),
-        interval=2, first=2, name="single_pair_intelligence",
-    )
-
     # Restore user runtime state before periodic jobs begin.
     restore_otc_edge_watcher_states()
     # v1.37: Trading Room retired; no session restore or jobs are scheduled.
@@ -34382,6 +34387,7 @@ def run_telegram_bot_only():
 # استخدم Start Command: python main.py
 render_app = create_embedded_copy_api()
 _telegram_bot_thread_started = False
+_spi_worker_task = None
 
 
 def _start_telegram_bot_background_once():
@@ -34406,6 +34412,24 @@ async def _render_app_startup():
     _start_telegram_bot_background_once()
     _start_support_bot_background_once()
     logger.warning("TRADING TIME Web Service startup complete. Copy API is listening and bot thread is starting.")
+
+
+@render_app.on_event("startup")
+async def _render_spi_startup():
+    global _spi_worker_task
+    if _spi_worker_task is None:
+        from single_pair_intelligence.runtime import run_worker
+        _spi_worker_task = asyncio.create_task(run_worker(globals()), name="single_pair_intelligence")
+
+
+@render_app.on_event("shutdown")
+async def _render_spi_shutdown():
+    if _spi_worker_task is not None:
+        _spi_worker_task.cancel()
+        try:
+            await _spi_worker_task
+        except asyncio.CancelledError:
+            pass
 
 
 # Support has its own token, polling application and client. It is off by default

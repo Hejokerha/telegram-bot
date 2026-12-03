@@ -80,6 +80,9 @@ def snapshot(namespace, now):
         payout = float(instrument.get("payout", 0))
         quote_age = now - stamp(tick.get("time", 0))
         metadata_age = now - stamp(instrument.get("updated_at", 0))
+        refresh=getattr(feed,"request_spi_metadata_refresh",None)
+        if metadata_age >= 60 and callable(refresh):
+            refresh()
         fresh = (identity and connected and tick.get("source") == "quotes/stream"
                  and -.5 <= quote_age <= 3 and 0 <= metadata_age <= 120
                  and math.isfinite(payout) and 85 <= payout <= 100)
@@ -247,13 +250,42 @@ async def job(context, namespace):
             if _verified_channel == e.get("channel_id"):
                 await publish(context, e, p, time.time())
             await publish_results(context, e)
+            before_checkpoint=_journal.last_checkpoint
             await asyncio.to_thread(_journal.checkpoint,time.time())
+            if _journal.last_checkpoint != before_checkpoint:
+                health=e.get("live",{})
+                with e.lock:
+                    count=e.db.execute("SELECT count(*) FROM candles").fetchone()[0]
+                log.info("SPI heartbeat | pair=USD/BRL_OTC | identity=%s | fresh=%s | payout=%s | candles=%s | channel_verified=%s | durable=firebase",
+                         health.get("identity_verified"),health.get("fresh"),health.get("payout"),count,_verified_channel)
         except Exception as exc:
             log.exception("SPI isolated job failed")
             try:
                 engine().set("last_error", type(exc).__name__)
             except Exception:
                 pass
+
+
+async def run_worker(namespace, bot_factory=None):
+    """Independent sender/collector. Never polls Telegram or starts another Application."""
+    from types import SimpleNamespace
+    if bot_factory is None:
+        from telegram import Bot
+        bot_factory=Bot
+    while True:
+        try:
+            async with bot_factory(token=namespace["BOT_TOKEN"]) as bot:
+                log.info("SPI independent paper worker started (no Telegram polling)")
+                context=SimpleNamespace(bot=bot)
+                while True:
+                    started=time.monotonic()
+                    await job(context,namespace)
+                    await asyncio.sleep(max(.1,2-(time.monotonic()-started)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("SPI worker retry (%s)",type(exc).__name__)
+            await asyncio.sleep(10)
 
 
 async def configure_channel(bot, requested, namespace):
