@@ -4,3 +4,4 @@ serviceAccountKey.json
 __pycache__/
 .env.support
 support_data/
+spi_data/

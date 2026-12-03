@@ -1184,7 +1184,7 @@ BOT_RELEASE_VERSION = "v0.86"
 # v1.12 keeps the versioned signal contract and makes OTC Edge transport-aware:
 # a fresh authenticated Android REST poll is a valid online execution transport,
 # so OTC Edge no longer requires the Chrome extension to be connected.
-COPY_SERVER_VERSION = "1.49.21"
+COPY_SERVER_VERSION = "1.50.0"
 # The published Firebase APK is build 122. Older Render environment values
 # must not make the in-app update notice point users at an obsolete release.
 MOBILE_APP_LATEST_BUILD = max(122, int(os.getenv("MOBILE_APP_LATEST_BUILD", "122")))
@@ -5669,6 +5669,37 @@ def can_autopublish_timeframe(timeframe_minutes: int, check_dt: datetime | None 
 
 
 # ===== Quotex OTC Live Feed =====
+def spi_record_quote_tick(symbol, ts, price):
+    """Isolated, bounded quote capture. Never dispatches or executes signals."""
+    if symbol != "BRLUSD_otc":
+        return
+    try:
+        from single_pair_intelligence.runtime import record_quote_tick
+        record_quote_tick(symbol, ts, price)
+    except Exception:
+        logger.debug("SPI quote capture unavailable", exc_info=True)
+
+
+def spi_record_m1_history(symbol, bars):
+    if symbol != "BRLUSD_otc":
+        return
+    try:
+        from single_pair_intelligence.runtime import record_history
+        record_history(symbol, bars, time_module.time())
+    except Exception:
+        logger.debug("SPI historical capture unavailable", exc_info=True)
+
+
+async def single_pair_intelligence_job(context):
+    from single_pair_intelligence.runtime import job
+    await job(context, globals())
+
+
+async def single_pair_intelligence_command(update, context):
+    from single_pair_intelligence.runtime import command
+    await command(update, context, globals())
+
+
 class QuotexOTCLiveFeed:
     """Central Quotex OTC market-data feed.
 
@@ -5887,6 +5918,8 @@ class QuotexOTCLiveFeed:
                 self.extension_m1_history_received_at[symbol] = now_iso()
             self.history_hydration_received_at[symbol] = now_iso()
             self.history_hydration_requested.discard(symbol)
+        if "spi_record_m1_history" in globals():
+            spi_record_m1_history(symbol, list(normalized.values()))
         return len(normalized)
 
     def get_dynamic_otc_pairs(self, min_payout: int | None = None) -> dict:
@@ -7122,6 +7155,8 @@ class QuotexOTCLiveFeed:
                 self.candles.setdefault(symbol, {}).update(normalized_candles)
                 self.history_hydration_received_at[symbol] = now_iso()
                 self.history_hydration_requested.discard(symbol)
+            if "spi_record_m1_history" in globals():
+                spi_record_m1_history(symbol, list(normalized_candles.values()))
             logger.info("Quotex M1 history loaded | symbol=%s | candles=%s", symbol, len(normalized_candles))
             return
 
@@ -7211,6 +7246,8 @@ class QuotexOTCLiveFeed:
                     "source": "quotes/stream",
                 }
                 self._quote_generation_by_symbol[symbol] = self._quote_generation_by_symbol.get(symbol, 0) + 1
+                if "spi_record_quote_tick" in globals():
+                    spi_record_quote_tick(symbol, ts, price)
                 accepted += 1
 
         if accepted:
@@ -33455,6 +33492,22 @@ def create_embedded_copy_api():
         finally:
             _mobile_signal_clients.pop(client_id, None)
 
+    @copy_api.get("/api/admin/single-pair-intelligence")
+    async def single_pair_intelligence_admin_status(x_ttcopy_secret: str | None = Header(default=None)):
+        try:
+            _copy_server_check_secret(x_ttcopy_secret)
+        except ValueError as e:
+            raise HTTPException(status_code=401, detail=str(e))
+        from single_pair_intelligence.runtime import engine
+        return await asyncio.to_thread(lambda: engine().status())
+
+    @copy_api.get("/api/mobile/admin/single-pair-intelligence")
+    async def single_pair_intelligence_mobile_status(authorization: str | None = Header(default=None)):
+        session = await asyncio.to_thread(_mobile_bearer_session, authorization)
+        _mobile_require_admin(session)
+        from single_pair_intelligence.runtime import engine
+        return await asyncio.to_thread(lambda: engine().status())
+
     @copy_api.get("/api/admin/status")
     async def copy_admin_status(x_ttcopy_secret: str | None = Header(default=None)):
         try:
@@ -34224,6 +34277,12 @@ def run_telegram_bot_only():
 
     job_queue = app.job_queue
 
+    # SPI owns its archive, strategy state and channel. It has no copy/execution bus.
+    job_queue.run_repeating(
+        _scheduler_singleflight(single_pair_intelligence_job, "single_pair_intelligence"),
+        interval=2, first=2, name="single_pair_intelligence",
+    )
+
     # Restore user runtime state before periodic jobs begin.
     restore_otc_edge_watcher_states()
     # v1.37: Trading Room retired; no session restore or jobs are scheduled.
@@ -34307,6 +34366,7 @@ def run_telegram_bot_only():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("syscheck", full_system_diagnostics_command))
     app.add_handler(CommandHandler("otchealth", otc_health_command))
+    app.add_handler(CommandHandler("spi", single_pair_intelligence_command))
     app.add_handler(CallbackQueryHandler(handle_admin_buttons))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(telegram_error_handler)
