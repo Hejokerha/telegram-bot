@@ -265,7 +265,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         feed = SimpleNamespace(lock=threading.Lock(), connected=True, instruments={SYMBOL:info},
             last_tick={SYMBOL:{"time":BASE+2,"source":"quotes/stream"}},
             add_symbol=lambda s:None, request_m1_history=lambda *a,**k:None)
-        self.assertTrue(runtime.snapshot({"quotex_otc_feed":feed},BASE+3)[3])
+        health=runtime.snapshot({"quotex_otc_feed":feed},BASE+3)
+        self.assertTrue(health[3])
+        self.assertEqual(health[4]["instruments_count"],1)
+        self.assertEqual(health[4]["brl_instruments"][SYMBOL]["name"],PAIR)
         self.assertFalse(runtime.snapshot({"quotex_otc_feed":feed},BASE+180)[3])
         info["name"] = "BRL/USD (OTC)"
         self.assertFalse(runtime.snapshot({"quotex_otc_feed":feed},BASE+3)[3])

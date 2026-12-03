@@ -72,6 +72,10 @@ def snapshot(namespace, now):
         _history_at = now
     with feed.lock:
         instrument = dict(feed.instruments.get(SYMBOL) or {})
+        instruments_count=len(feed.instruments)
+        brl_instruments={str(s):{"name":info.get("name"),"payout":info.get("payout"),"is_otc":info.get("is_otc")}
+                         for s,info in feed.instruments.items()
+                         if "BRL" in (str(s)+str(info.get("name", ""))).upper()}
         tick = dict(feed.last_tick.get(SYMBOL) or {})
         connected = bool(feed.connected)
     identity = bool(instrument.get("is_otc") and
@@ -95,6 +99,7 @@ def snapshot(namespace, now):
         "identity_verified": identity, "connected": connected, "payout": payout,
         "quote_age_seconds": quote_age, "metadata_age_seconds": metadata_age,
         "fresh": fresh, "checked_at": now,
+        "instruments_count":instruments_count,"brl_instruments":brl_instruments,
         "history_received_at": getattr(feed, "history_hydration_received_at", {}).get(SYMBOL)}
 
 
@@ -258,6 +263,9 @@ async def job(context, namespace):
                     count=e.db.execute("SELECT count(*) FROM candles").fetchone()[0]
                 log.info("SPI heartbeat | pair=USD/BRL_OTC | identity=%s | fresh=%s | payout=%s | candles=%s | channel_verified=%s | durable=firebase",
                          health.get("identity_verified"),health.get("fresh"),health.get("payout"),count,_verified_channel)
+                if not health.get("identity_verified"):
+                    log.info("SPI instrument diagnosis | instruments=%s | BRL=%s",
+                             health.get("instruments_count"),json.dumps(health.get("brl_instruments",{}),ensure_ascii=False))
         except Exception as exc:
             log.exception("SPI isolated job failed")
             try:
