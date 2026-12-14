@@ -602,7 +602,7 @@ structure_edge_admin_keyboard = ReplyKeyboardMarkup(
     [
         ["🟢 تشغيل Octopus", "🔴 إيقاف Octopus"],
         ["🌍 تشغيل تنفيذ Octopus للجميع", "🚨 إيقاف تنفيذ Octopus للجميع"],
-        ["📡 قناة Octopus"],
+        ["📡 قناة Octopus", "📡 قناة الأخطبوط الثانية"],
         ["📋 حالة Octopus", "📊 ملخص Octopus"],
         ["📊 وضع السوق ساعتين"],
         ["🟢 تنفيذ NORMAL", "🔄 تنفيذ REVERSE"],
@@ -19258,6 +19258,94 @@ async def octopus_history_job(context: ContextTypes.DEFAULT_TYPE):
     await asyncio.to_thread(_octopus_history_maintenance)
 
 
+
+# A second Telegram destination for the SAME candidate and pending trade.
+# No additional scanner, strategy state, scheduler or copy execution command.
+OCTOPUS_TEAM_CHANNEL_ID_RAW = os.getenv("OCTOPUS_TEAM_CHANNEL_ID", "-1006008791839").strip()
+octopus_mirror_admin_keyboard = ReplyKeyboardMarkup([
+    ["🟢 تشغيل الأخطبوط الثانية", "🔴 إيقاف الأخطبوط الثانية"],
+    ["🔗 ربط قناة الأخطبوط الثانية", "🎯 حد الأخطبوط الثانية"],
+    ["📋 حالة الأخطبوط الثانية", "📊 ملخص الأخطبوط الثانية"],
+    ["📜 نتائج الأخطبوط الثانية", "🧹 تصفير الأخطبوط الثانية"],
+    ["⬅️ رجوع"],
+], resize_keyboard=True)
+
+
+def _octopus_mirror_ref():
+    return _octopus_auto_channel_ref().child("team")
+
+
+def _octopus_mirror_settings():
+    # Fail closed for this destination only; never interrupt the live channel.
+    try:
+        data = _octopus_mirror_ref().child("settings").get() or {}
+        return {"enabled": bool(data.get("enabled", False)),
+                "channel_id": str(data.get("channel_id") or OCTOPUS_TEAM_CHANNEL_ID_RAW).strip(),
+                "daily_limit": max(0, int(data.get("daily_limit", 0) or 0))}
+    except Exception:
+        logger.exception("Octopus mirror settings unavailable")
+        return {"enabled": False, "channel_id": "", "daily_limit": 0}
+
+
+def _octopus_mirror_set(name, value):
+    try:
+        if name == "channel_id":
+            value = str(value).strip()
+            if not re.fullmatch(r"-100[0-9]+", value):
+                return False
+            if value == str(_structure_edge_target_chat_id()):
+                return False
+        elif name == "daily_limit":
+            value = int(value)
+            if value < 0:
+                return False
+        elif name == "enabled":
+            value = bool(value)
+            if value and not _octopus_mirror_settings()["channel_id"]:
+                return False
+        else:
+            return False
+        _octopus_mirror_ref().child("settings").update({name: value, "updated_at": now_iso()})
+        return True
+    except Exception:
+        logger.exception("Octopus mirror setting failed")
+        return False
+
+
+def _octopus_channel_targets(settings, day_key):
+    targets = []
+    for key, cfg, chat, root in (
+        ("live", settings, _structure_edge_target_chat_id() if STRUCTURE_EDGE_CHANNEL_ID_RAW.strip() else None, _octopus_auto_channel_ref()),
+        ("team", _octopus_mirror_settings(), None, _octopus_mirror_ref()),
+    ):
+        try:
+            chat = chat or cfg.get("channel_id")
+            if not cfg.get("enabled") or not chat or any(str(t["channel_id"]) == str(chat) for t in targets):
+                continue
+            day = root.child("daily").child(day_key).get() or {}
+            if cfg["daily_limit"] and int(day.get("signals", 0) or 0) >= cfg["daily_limit"]:
+                continue
+            targets.append({"key": key, "channel_id": chat})
+        except Exception:
+            logger.exception("Octopus destination unavailable: %s", key)
+    return targets
+
+
+def _octopus_delivery_ref(key):
+    return _octopus_mirror_ref() if key == "team" else _octopus_auto_channel_ref()
+
+
+def build_octopus_mirror_status():
+    cfg = _octopus_mirror_settings()
+    day = _octopus_mirror_ref().child("daily").child(get_utc3_day_key()).get() or {}
+    return ("📋 قناة الأخطبوط الثانية — نفس إشارات المحرك\n"
+            f"القناة: {cfg['channel_id'] or 'غير مضبوطة'}\n"
+            f"النشر: {'شغال' if cfg['enabled'] else 'متوقف'}\n"
+            f"الحد اليومي: {cfg['daily_limit'] or 'مفتوح'} | المنشور: {day.get('signals', 0)}\n"
+            "المضاعفة واتجاه التنفيذ من إعدادات الأخطبوط المشتركة.\n"
+            "إيقاف قناة اللايف لا يوقف هذه القناة؛ نتائج الإشارات السابقة تكتمل بعد الإيقاف.")
+
+
 def _octopus_auto_channel_ref():
     return system_ref().child("octopus_auto_channel_v1")
 
@@ -19360,43 +19448,59 @@ def _octopus_auto_channel_result_text(trade: dict, result: str) -> str:
 
 async def _octopus_auto_channel_finish(context: ContextTypes.DEFAULT_TYPE, trade: dict, result: str) -> bool:
     root = _octopus_auto_channel_ref()
-    result_ref = root.child("results").child(str(trade["entry_bucket"]))
-    try:
-        existing = await asyncio.to_thread(result_ref.get) or {}
-        if isinstance(existing, dict) and existing.get("posted_at"):
-            await asyncio.to_thread(root.child("pending_trade").delete)
-            _octopus_auto_channel_state["pending_trade"] = None
-            return True
-    except Exception as exc:
-        _octopus_auto_channel_state["last_error"] = str(exc)
-        logger.warning("Octopus channel result dedupe check failed: %s", exc)
+    # Legacy pending trades remain addressed to their original live channel.
+    deliveries = trade.get("deliveries") or [{"key": "live", "channel_id": trade.get("channel_id") or _structure_edge_target_chat_id()}]
+    all_sent = True
+    for destination in deliveries:
+        result_ref = _octopus_delivery_ref(destination["key"]).child("results").child(str(trade["entry_bucket"]))
+        try:
+            existing = await asyncio.to_thread(result_ref.get) or {}
+            if existing.get("posted_at"):
+                continue
+            if not destination.get("result_sent"):
+                sent = await safe_send_message(context.bot, chat_id=destination["channel_id"], text=_octopus_auto_channel_result_text(trade, result))
+                if not sent:
+                    all_sent = False
+                    continue
+                destination["result_sent"] = True
+                # Retain this marker in memory even if persistence fails.
+                trade["deliveries"] = deliveries
+                await asyncio.to_thread(root.child("pending_trade").set, trade)
+            record = {
+                "pair": trade["pair"], "symbol": trade["symbol"], "direction": trade["direction"],
+                "entry_bucket": int(trade["entry_bucket"]), "result": result,
+                "martingale_enabled": bool(trade.get("martingale_enabled")),
+                "martingale_step": int(trade.get("step", 0) or 0), "closed_at": now_iso(), "posted_at": now_iso(),
+            }
+            delivery_root = _octopus_delivery_ref(destination["key"])
+            day_key = _octopus_auto_channel_day_key(trade["entry_bucket"])
+            counter = "mg_wins" if result == "win" and record["martingale_step"] else {"win": "wins", "loss": "losses", "draw": "draws"}.get(result, "unresolved")
+            # Atomic result + daily count: retry cannot increment twice.
+            def commit(data):
+                data = dict(data or {})
+                results = dict(data.get("results") or {})
+                if not (results.get(str(trade["entry_bucket"])) or {}).get("posted_at"):
+                    results[str(trade["entry_bucket"])] = record
+                    daily = dict(data.get("daily") or {})
+                    day = dict(daily.get(day_key) or {})
+                    day[counter] = int(day.get(counter, 0) or 0) + 1
+                    daily[day_key] = day
+                    data.update(results=results, daily=daily)
+                return data
+            await asyncio.to_thread(delivery_root.transaction, commit)
+            if destination["key"] == "live":
+                _octopus_auto_channel_state["last_result"] = record
+        except Exception as exc:
+            all_sent = False
+            _octopus_auto_channel_state["last_error"] = str(exc)
+            logger.exception("Octopus result delivery failed: %s", destination["key"])
+    if not all_sent:
         return False
-    channel_id = trade.get("channel_id") or _structure_edge_target_chat_id()
-    sent = await safe_send_message(context.bot, chat_id=channel_id, text=_octopus_auto_channel_result_text(trade, result))
-    if not sent:
-        _octopus_auto_channel_state["last_error"] = "تعذر إرسال نتيجة Octopus إلى Telegram"
-        return False
-    record = {
-        "pair": trade["pair"], "symbol": trade["symbol"], "direction": trade["direction"],
-        "entry_bucket": int(trade["entry_bucket"]), "result": result,
-        "martingale_enabled": bool(trade.get("martingale_enabled")),
-        "martingale_step": int(trade.get("step", 0) or 0), "closed_at": now_iso(), "posted_at": now_iso(),
-    }
-    _octopus_auto_channel_state["last_result"] = record
-    _octopus_auto_channel_state["last_error"] = None
     try:
-        await asyncio.to_thread(result_ref.set, record)
-        day_ref = root.child("daily").child(_octopus_auto_channel_day_key(trade["entry_bucket"]))
-        day = await asyncio.to_thread(day_ref.get) or {}
-        if not isinstance(day, dict):
-            day = {}
-        key = "mg_wins" if result == "win" and record["martingale_step"] else {"win": "wins", "loss": "losses", "draw": "draws"}.get(result, "unresolved")
-        await asyncio.to_thread(day_ref.update, {key: int(day.get(key, 0) or 0) + 1})
         await asyncio.to_thread(root.child("pending_trade").delete)
     except Exception as exc:
-        # Do not post a duplicate result merely because the statistics write failed.
         _octopus_auto_channel_state["last_error"] = str(exc)
-        logger.exception("Octopus channel result persistence failed: %s", exc)
+        return False
     _octopus_auto_channel_state["pending_trade"] = None
     return True
 
@@ -19432,7 +19536,7 @@ async def octopus_auto_channel_job(context: ContextTypes.DEFAULT_TYPE):
         if await _octopus_auto_channel_resolve(context, now_ts):
             return
         settings = await asyncio.to_thread(_octopus_auto_channel_settings)
-        if not settings["enabled"] or not STRUCTURE_EDGE_CHANNEL_ID_RAW.strip():
+        if not settings["enabled"] and not (await asyncio.to_thread(_octopus_mirror_settings))["enabled"]:
             return
         current_bucket = int(now_ts // 60) * 60
         second = now_ts - current_bucket
@@ -19449,9 +19553,8 @@ async def octopus_auto_channel_job(context: ContextTypes.DEFAULT_TYPE):
             return
         day_key = _octopus_auto_channel_day_key(target)
         root = _octopus_auto_channel_ref()
-        day = await asyncio.to_thread(lambda: root.child("daily").child(day_key).get() or {})
-        limit = int(settings["daily_limit"])
-        if limit and int((day or {}).get("signals", 0) or 0) >= limit:
+        targets = await asyncio.to_thread(_octopus_channel_targets, settings, day_key)
+        if not targets:
             return
         _octopus_auto_channel_state["scan_attempts"] = attempts + 1
         _octopus_auto_channel_state["last_scan_at"] = now_ts
@@ -19479,17 +19582,31 @@ async def octopus_auto_channel_job(context: ContextTypes.DEFAULT_TYPE):
         # before the candle opens; Firebase/Telegram latency may consume PRE-ARM.
         if time_module.time() >= target - OCTOPUS_AUTO_CHANNEL_MIN_LEAD_SECONDS:
             return
-        sent = await safe_send_message(context.bot, chat_id=trade["channel_id"], text=_octopus_auto_channel_signal_text(trade))
-        if not sent:
+        async def deliver_signal(destination):
+            try:
+                sent = await safe_send_message(context.bot, chat_id=destination["channel_id"], text=_octopus_auto_channel_signal_text(trade))
+            except Exception:
+                logger.exception("Octopus signal delivery failed: %s", destination["key"])
+                sent = False
+            return dict(destination) if sent else None
+        # Submit both copies together so a slow destination cannot consume the
+        # other's PRE-ARM lead time. There is still just one selected trade.
+        deliveries = [item for item in await asyncio.gather(*(deliver_signal(destination) for destination in targets)) if item]
+        if not deliveries:
             _octopus_auto_channel_state["last_error"] = "تعذر إرسال إشارة Octopus إلى Telegram"
             return
+        trade["deliveries"] = deliveries
         _octopus_auto_channel_state["pending_trade"] = trade
         _octopus_auto_channel_state["last_signal"] = trade
         _octopus_auto_channel_state["last_sent_lead_seconds"] = round(max(0.0, target - time_module.time()), 2)
         _octopus_auto_channel_state["last_error"] = None
         await asyncio.to_thread(root.child("pending_trade").set, trade)
-        count = int((day or {}).get("signals", 0) or 0) + 1
-        await asyncio.to_thread(root.child("daily").child(day_key).update, {"signals": count})
+        for destination in deliveries:
+            day_ref = _octopus_delivery_ref(destination["key"]).child("daily").child(day_key)
+            try:
+                await asyncio.to_thread(day_ref.transaction, lambda day: dict(day or {}, signals=int((day or {}).get("signals", 0) or 0) + 1))
+            except Exception:
+                logger.exception("Octopus signal count failed: %s", destination["key"])
         logger.info("Octopus automatic channel signal | pair=%s | direction=%s | entry=%s | martingale=%s", pair, direction, target, trade["martingale_enabled"])
     except Exception as exc:
         _octopus_auto_channel_state["last_error"] = str(exc)
@@ -19542,10 +19659,10 @@ def build_octopus_auto_channel_status() -> str:
     )[:3900]
 
 
-def build_octopus_auto_channel_summary() -> str:
-    root = _octopus_auto_channel_ref()
+def build_octopus_auto_channel_summary(audience="live") -> str:
+    root = _octopus_delivery_ref(audience)
     day = root.child("daily").child(get_utc3_day_key()).get() or {}
-    result = _octopus_auto_channel_state.get("last_result") or {}
+    result = (_octopus_auto_channel_state.get("last_result") or {}) if audience == "live" else {}
     if not result:
         recent = root.child("results").order_by_key().limit_to_last(1).get() or {}
         if isinstance(recent, dict):
@@ -19559,8 +19676,8 @@ def build_octopus_auto_channel_summary() -> str:
     )
 
 
-def build_octopus_auto_channel_recent_results() -> str:
-    rows = _octopus_auto_channel_ref().child("results").order_by_key().limit_to_last(10).get() or {}
+def build_octopus_auto_channel_recent_results(audience="live") -> str:
+    rows = _octopus_delivery_ref(audience).child("results").order_by_key().limit_to_last(10).get() or {}
     if not isinstance(rows, dict) or not rows:
         return "📜 لا توجد نتائج منشورة لقناة Octopus بعد."
     lines = ["📜 آخر نتائج قناة Octopus", "━━━━━━━━━━━━━━"]
@@ -19573,12 +19690,13 @@ def build_octopus_auto_channel_recent_results() -> str:
     return "\n".join(lines)[:3900]
 
 
-def _octopus_auto_channel_reset_results() -> bool:
+def _octopus_auto_channel_reset_results(audience="live") -> bool:
     try:
-        root = _octopus_auto_channel_ref()
+        root = _octopus_delivery_ref(audience)
         root.child("results").delete()
         root.child("daily").delete()
-        _octopus_auto_channel_state["last_result"] = None
+        if audience == "live":
+            _octopus_auto_channel_state["last_result"] = None
         return True
     except Exception as exc:
         _octopus_auto_channel_state["last_error"] = str(exc)
@@ -30136,6 +30254,42 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
             else:
                 await update.message.reply_text("تم إلغاء الإيقاف العام.", reply_markup=structure_edge_admin_keyboard)
+            return
+
+        if text == "📡 قناة الأخطبوط الثانية":
+            context.user_data["step"] = None
+            await update.message.reply_text(await asyncio.to_thread(build_octopus_mirror_status), reply_markup=octopus_mirror_admin_keyboard)
+            return
+        if text in {"🟢 تشغيل الأخطبوط الثانية", "🔴 إيقاف الأخطبوط الثانية"}:
+            ok = await asyncio.to_thread(_octopus_mirror_set, "enabled", text.startswith("🟢"))
+            await update.message.reply_text("✅ تم حفظ إعداد النشر للقناة الثانية." if ok else "❌ تعذر الحفظ. اربط معرّف القناة أولًا.", reply_markup=octopus_mirror_admin_keyboard)
+            return
+        if text in {"🔗 ربط قناة الأخطبوط الثانية", "🎯 حد الأخطبوط الثانية"}:
+            context.user_data["step"] = "octopus_mirror_id" if text.startswith("🔗") else "octopus_mirror_limit"
+            await update.message.reply_text("أرسل معرّف القناة بصيغة -100… وأضف البوت مشرفًا فيها." if text.startswith("🔗") else "أرسل حد الصفقات اليومي. 0 للنشر المفتوح.", reply_markup=octopus_mirror_admin_keyboard)
+            return
+        if step in {"octopus_mirror_id", "octopus_mirror_limit"}:
+            name = "channel_id" if step == "octopus_mirror_id" else "daily_limit"
+            value = text if name == "channel_id" else safe_int(text, -1)
+            ok = await asyncio.to_thread(_octopus_mirror_set, name, value)
+            context.user_data["step"] = None
+            await update.message.reply_text("✅ تم الحفظ." if ok else "❌ قيمة غير صالحة أو القناة هي قناة اللايف نفسها.", reply_markup=octopus_mirror_admin_keyboard)
+            return
+        if text == "📋 حالة الأخطبوط الثانية":
+            await update.message.reply_text(await asyncio.to_thread(build_octopus_mirror_status), reply_markup=octopus_mirror_admin_keyboard)
+            return
+        if text in {"📊 ملخص الأخطبوط الثانية", "📜 نتائج الأخطبوط الثانية"}:
+            report = build_octopus_auto_channel_summary if text.startswith("📊") else build_octopus_auto_channel_recent_results
+            await update.message.reply_text("🐙 قناة الفريق\n" + await asyncio.to_thread(report, "team"), reply_markup=octopus_mirror_admin_keyboard)
+            return
+        if text == "🧹 تصفير الأخطبوط الثانية":
+            context.user_data["step"] = "octopus_mirror_reset"
+            await update.message.reply_text("تصفير نتائج وإحصائيات القناة الثانية فقط؟", reply_markup=admin_confirm_keyboard)
+            return
+        if step == "octopus_mirror_reset":
+            context.user_data["step"] = None
+            ok = is_admin_confirm_text(text) and await asyncio.to_thread(_octopus_auto_channel_reset_results, "team")
+            await update.message.reply_text("✅ تم التصفير." if ok else "تم الإلغاء أو تعذر التصفير.", reply_markup=octopus_mirror_admin_keyboard)
             return
 
         if text == "📡 قناة Octopus":
