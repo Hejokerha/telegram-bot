@@ -13,7 +13,7 @@ NAMES = {
     "_octopus_auto_channel_day_key", "_octopus_auto_channel_grade",
     "_octopus_auto_channel_signal_text", "_octopus_auto_channel_result_text",
     "_octopus_auto_channel_finish", "_octopus_auto_channel_resolve",
-    "octopus_auto_channel_job",
+    "octopus_auto_channel_job", "_octopus_channel_targets", "_octopus_delivery_ref",
 }
 
 
@@ -39,6 +39,15 @@ class Ref:
     def update(self, value):
         self._parent().setdefault(self.path[-1], {}).update(value)
 
+    def transaction(self, fn):
+        value = fn(self.get())
+        if self.path:
+            self.set(value)
+        else:
+            self.root.clear()
+            self.root.update(value)
+        return value
+
     def delete(self):
         self._parent().pop(self.path[-1], None)
 
@@ -48,6 +57,7 @@ class OctopusAutoChannelTests(unittest.IsolatedAsyncioTestCase):
         self.root = {}
         self.sent = []
         self.candles = {}
+        self.mirror = {"enabled": False, "channel_id": "-100456", "daily_limit": 0}
         self.now = 1_792_000_000.0
         self.context = SimpleNamespace(bot=object())
 
@@ -63,6 +73,8 @@ class OctopusAutoChannelTests(unittest.IsolatedAsyncioTestCase):
             "_octopus_auto_channel_state": {"pending_trade": None, "loaded": True, "last_error": None},
             "_octopus_mode_detector_state": {},
             "_octopus_auto_channel_ref": lambda: Ref(self.root),
+            "_octopus_mirror_ref": lambda: Ref(self.root).child("team"),
+            "_octopus_mirror_settings": lambda: dict(self.mirror),
             "_octopus_auto_channel_restore": lambda: True,
             "_octopus_auto_channel_settings": lambda: {"enabled": True, "daily_limit": 0, "martingale_enabled": False},
             "_octopus_snapshot_ready": lambda: True,
@@ -77,7 +89,7 @@ class OctopusAutoChannelTests(unittest.IsolatedAsyncioTestCase):
             "OCTOPUS_AUTO_CHANNEL_SCAN_FIRST_SECOND": 38.0,
             "OCTOPUS_AUTO_CHANNEL_SCAN_LAST_SECOND": 44.0,
             "OCTOPUS_AUTO_CHANNEL_MIN_LEAD_SECONDS": 15.0,
-            "logger": SimpleNamespace(info=lambda *args: None, exception=lambda *args: None),
+            "logger": SimpleNamespace(warning=lambda *args: None, info=lambda *args: None, exception=lambda *args: None),
         }
         tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
         selected = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in NAMES]
@@ -152,6 +164,102 @@ class OctopusAutoChannelTests(unittest.IsolatedAsyncioTestCase):
         grade = self.ns["_octopus_auto_channel_grade"]
         self.assertEqual(grade("CALL", {}), "unknown")
         self.assertEqual(grade("CALL", {"open": 1.0, "close": 1.0}), "draw")
+
+
+    def scan_ready(self):
+        calls = []
+        def scan(bucket):
+            calls.append(bucket)
+            return {"ready": 22, "ranked": [{"pair": "EURUSD_otc", "symbol": "EURUSD_otc", "direction": "PUT", "payout": 91}]}
+        self.ns["_octopus_sr_prearm_watch_scan"] = scan
+        return calls
+
+    async def test_same_signal_two_destinations_one_scan(self):
+        self.mirror["enabled"] = True
+        calls = self.scan_ready()
+        await self.ns["octopus_auto_channel_job"](self.context)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([str(c) for c, _ in self.sent], ["-100123", "-100456"])
+        self.assertEqual(self.sent[0][1], self.sent[1][1])
+        self.assertEqual(len(self.root["pending_trade"]["deliveries"]), 2)
+
+    async def test_team_publishes_when_live_stopped(self):
+        self.mirror["enabled"] = True
+        self.ns["_octopus_auto_channel_settings"] = lambda: {"enabled": False, "daily_limit": 0, "martingale_enabled": False}
+        self.scan_ready()
+        await self.ns["octopus_auto_channel_job"](self.context)
+        self.assertEqual([str(c) for c, _ in self.sent], ["-100456"])
+        self.assertNotIn("daily", {k: v for k,v in self.root.items() if k != "team"})
+
+    async def test_live_quota_does_not_stop_team(self):
+        self.mirror["enabled"] = True
+        self.ns["_octopus_auto_channel_settings"] = lambda: {"enabled": True, "daily_limit": 1, "martingale_enabled": False}
+        key = self.ns["_octopus_auto_channel_day_key"](int(self.now // 60)*60+60)
+        self.root["daily"] = {key: {"signals": 1}}
+        self.scan_ready()
+        await self.ns["octopus_auto_channel_job"](self.context)
+        self.assertEqual([str(c) for c, _ in self.sent], ["-100456"])
+
+    async def test_failed_live_send_does_not_block_team_or_get_result(self):
+        self.mirror["enabled"] = True
+        async def send(bot, chat_id, text):
+            if str(chat_id) == "-100123":
+                return False
+            self.sent.append((chat_id,text))
+            return True
+        self.ns["safe_send_message"] = send
+        self.scan_ready()
+        await self.ns["octopus_auto_channel_job"](self.context)
+        trade = self.root["pending_trade"]
+        self.assertEqual([d["key"] for d in trade["deliveries"]], ["team"])
+        self.candles[(trade["symbol"],trade["entry_bucket"])] = {"open": 1.1, "close": 1.0}
+        self.assertFalse(await self.ns["_octopus_auto_channel_resolve"](self.context,trade["entry_bucket"]+66))
+        self.assertEqual(len(self.sent),2)
+
+    async def test_result_uses_original_recipients_after_stop_rebind_restart(self):
+        self.mirror["enabled"] = True
+        self.scan_ready()
+        await self.ns["octopus_auto_channel_job"](self.context)
+        import copy
+        trade = copy.deepcopy(self.root["pending_trade"])
+        self.ns["_octopus_auto_channel_state"]["pending_trade"] = trade
+        self.mirror.update(enabled=False, channel_id="-100999")
+        self.candles[(trade["symbol"],trade["entry_bucket"])] = {"open": 1.1, "close": 1.0}
+        self.assertFalse(await self.ns["_octopus_auto_channel_resolve"](self.context,trade["entry_bucket"]+66))
+        self.assertEqual([str(c) for c,_ in self.sent[2:]], ["-100123", "-100456"])
+        self.assertEqual(self.root["team"]["results"][str(trade["entry_bucket"])]["result"], "win")
+
+    async def test_result_retry_only_retries_failed_destination(self):
+        trade = self.trade()
+        trade["deliveries"] = [{"key":"live","channel_id":-100123},{"key":"team","channel_id":-100456}]
+        self.ns["_octopus_auto_channel_state"]["pending_trade"] = trade
+        failed = [False]
+        async def send(bot,chat_id,text):
+            if chat_id == -100456 and not failed[0]:
+                failed[0] = True
+                return False
+            self.sent.append((chat_id,text))
+            return True
+        self.ns["safe_send_message"] = send
+        self.assertFalse(await self.ns["_octopus_auto_channel_finish"](self.context,trade,"win"))
+        self.assertTrue(await self.ns["_octopus_auto_channel_finish"](self.context,trade,"win"))
+        self.assertEqual([c for c,_ in self.sent], [-100123,-100456])
+        key=self.ns["_octopus_auto_channel_day_key"](trade["entry_bucket"])
+        self.assertEqual(self.root["daily"][key]["wins"],1)
+        self.assertEqual(self.root["team"]["daily"][key]["wins"],1)
+
+    async def test_both_stopped_no_scan(self):
+        self.ns["_octopus_auto_channel_settings"] = lambda: {"enabled": False, "daily_limit": 0, "martingale_enabled": False}
+        calls=self.scan_ready()
+        await self.ns["octopus_auto_channel_job"](self.context)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.sent, [])
+
+    async def test_duplicate_destination_receives_one_signal(self):
+        self.mirror.update(enabled=True,channel_id="-100123")
+        self.scan_ready()
+        await self.ns["octopus_auto_channel_job"](self.context)
+        self.assertEqual(len(self.sent),1)
 
 
 if __name__ == "__main__":
