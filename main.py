@@ -17320,7 +17320,10 @@ def _octopus_restore_snapshot_once():
     # channel root downloads the entire live/team tree on every result.
     def commit_result(data):
         existing_result = data if isinstance(data, dict) else {}
-        return existing_result if existing_result.get("posted_at") else record
+        return existing_result if existing_result.get("posted_at") else recor"hour_stats",
+                    "pair_regime_stats",
+                    "pair_regime_hour_stats",
+                    "market_setup_stats",
     committed = await asyncio.to_thread(result_ref.transaction, commit_result)
     if isinstance(committed, dict) and committed.get("posted_at") == record.get("posted_at"):
         day_ref = delivery_root.child("daily").child(day_key)
