@@ -17320,7 +17320,7 @@ def _octopus_restore_snapshot_once():
     # channel root downloads the entire live/team tree on every result.
     def commit_result(data):
         existing_result = data if isinstance(data, dict) else {}
-        return existing_result if existing_result.get("posted_at") else recor"hour_stats",
+        return existing_result if existing_result.get("posted_at") else recor"hour_stats"else record
                     "pair_regime_stats"else record
                     "pair_regime_hour_stats",
                     "market_setup_stats",
