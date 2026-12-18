@@ -17320,26 +17320,23 @@ def _octopus_restore_snapshot_once():
         if isinstance(snap, dict):
             for key in (
                 "model_stats", "family_stats", "pair_stats", "regime_stats", "hour_stats",
-                "pair_regime_stats", "pair_regime_hour_stats", "market_setup_stats",
-            ):
-                value = snap.get(key)
-                if isinstance(value, dict):
-                    _octopus_state[key] = value
-            recent = snap.get("recent") or {}
-            if isinstance(recent, dict):
-                _octopus_state["recent"] = {str(k): str(v)[-OCTOPUS_RECENT_MODEL_WINDOW:] for k, v in recent.items()}
-            recent_pr = snap.get("recent_pair_regime") or {}
-            if isinstance(recent_pr, dict):
-                _octopus_state["recent_pair_regime"] = {str(k): str(v)[-OCTOPUS_RECENT_MODEL_WINDOW:] for k, v in recent_pr.items()}
-            recent_ms = snap.get("recent_market_setup") or {}
-            if isinstance(recent_ms, dict):
-                _octopus_state["recent_market_setup"] = {str(k): str(v)[-OCTOPUS_RECENT_MODEL_WINDOW:] for k, v in recent_ms.items()}
-            meta = snap.get("meta") or {}
-            _octopus_state["total_observations"] = int(meta.get("total_observations", 0) or 0)
-            _octopus_state["total_pair_minutes"] = int(meta.get("total_pair_minutes", 0) or 0)
-
-        # Execution counters/lock are version-local. On first v1.28 deploy this node
-        # is empty, so counters genuinely start from zero. On a process restart,
+                delivery_root = _octopus_delivery_ref(destination["key"])
+    result_ref = delivery_root.child("results").child(str(trade["entry_bucket"]))
+    day_key = _octopus_auto_channel_day_key(trade["entry_bucket"])
+    counter = "mg_wins" if result == "win" and record["martingale_step"] else {"win": "wins", "loss": "losses", "draw": "draws"}.get(result, "unresolved")
+    # Keep the transaction on the single result node. A transaction on the
+    # channel root downloads the entire live/team tree on every result.
+    def commit_result(data):
+        existing_result = data if isinstance(data, dict) else {}
+        return existing_result if existing_result.get("posted_at") else record
+    committed = await asyncio.to_thread(result_ref.transaction, commit_result)
+    if isinstance(committed, dict) and committed.get("posted_at") == record.get("posted_at"):
+        day_ref = delivery_root.child("daily").child(day_key)
+        def increment_day(day):
+            day = dict(day or {})
+            day[counter] = int(day.get(counter, 0) or 0) + 1
+            return day
+        await asyncio.to_thread(day_ref.transaction, increment_day)
         # v1.28 resumes its own telemetry and any still-valid execution lock.
         runtime = _octopus_runtime_ref().get() or {}
         if isinstance(runtime, dict) and str(runtime.get("engine") or "") == OCTOPUS_ENGINE_VERSION:
