@@ -17321,7 +17321,7 @@ def _octopus_restore_snapshot_once():
     def commit_result(data):
         existing_result = data if isinstance(data, dict) else {}
         return existing_result if existing_result.get("posted_at") else recor"hour_stats",
-                    "pair_regime_stats",
+                    "pair_regime_stats"else record
                     "pair_regime_hour_stats",
                     "market_setup_stats",
     committed = await asyncio.to_thread(result_ref.transaction, commit_result)
