@@ -17312,7 +17312,23 @@ def _octopus_restore_snapshot_once():
     if _octopus_state.get("loaded"):
         _octopus_selector_extend_state()
         return
-    _octopus_state["loaded"] = True
+    _octopus_state["loaded"] = Trudelivery_root = _octopus_delivery_ref(destination["key"])
+    result_ref = delivery_root.child("results").child(str(trade["entry_bucket"]))
+    day_key = _octopus_auto_channel_day_key(trade["entry_bucket"])
+    counter = "mg_wins" if result == "win" and record["martingale_step"] else {"win": "wins", "loss": "losses", "draw": "draws"}.get(result, "unresolved")
+    # Keep the transaction on the single result node. A transaction on the
+    # channel root downloads the entire live/team tree on every result.
+    def commit_result(data):
+        existing_result = data if isinstance(data, dict) else {}
+        return existing_result if existing_result.get("posted_at") else record
+    committed = await asyncio.to_thread(result_ref.transaction, commit_result)
+    if isinstance(committed, dict) and committed.get("posted_at") == record.get("posted_at"):
+        day_ref = delivery_root.child("daily").child(day_key)
+        def increment_day(day):
+            day = dict(day or {})
+            day[counter] = int(day.get(counter, 0) or 0) + 1
+            return day
+        await asyncio.to_thread(day_ref.transaction, increment_day)
     _octopus_selector_extend_state()
     try:
         # Long-lived Shadow knowledge is preserved across execution versions.
