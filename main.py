@@ -17319,23 +17319,9 @@ def _octopus_restore_snapshot_once():
         snap = _octopus_base_ref().child("snapshot").get() or {}
         if isinstance(snap, dict):
             for key in (
-                "model_stats", "family_stats", "pair_stats", "regime_stats", "hour_stats",
-                delivery_root = _octopus_delivery_ref(destination["key"])
-    result_ref = delivery_root.child("results").child(str(trade["entry_bucket"]))
-    day_key = _octopus_auto_channel_day_key(trade["entry_bucket"])
-    counter = "mg_wins" if result == "win" and record["martingale_step"] else {"win": "wins", "loss": "losses", "draw": "draws"}.get(result, "unresolved")
-    # Keep the transaction on the single result node. A transaction on the
-    # channel root downloads the entire live/team tree on every result.
-    def commit_result(data):
-        existing_result = data if isinstance(data, dict) else {}
-        return existing_result if existing_result.get("posted_at") else record
-    committed = await asyncio.to_thread(result_ref.transaction, commit_result)
-    if isinstance(committed, dict) and committed.get("posted_at") == record.get("posted_at"):
-        day_ref = delivery_root.child("daily").child(day_key)
-        def increment_day(day):
-            day = dict(day or {})
-            day[counter] = int(day.get(counter, 0) or 0) + 1
-            return day
+                    "pair_regime_stats",
+                    "pair_regime_hour_stats",
+                    "market_setup_stats",
         await asyncio.to_thread(day_ref.transaction, increment_day)
         # v1.28 resumes its own telemetry and any still-valid execution lock.
         runtime = _octopus_runtime_ref().get() or {}
