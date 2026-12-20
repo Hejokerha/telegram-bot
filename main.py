@@ -17312,36 +17312,34 @@ def _octopus_restore_snapshot_once():
     if _octopus_state.get("loaded"):
         _octopus_selector_extend_state()
         return
-    _octopus_state["loaded"] = Trudelivery_root = _octopus_delivery_ref(destination["key"])
-    result_ref = delivery_root.child("results").child(str(trade["entry_bucket"]))
-    day_key = _octopus_auto_channel_day_key(trade["entry_bucket"])
-    counter = "mg_wins" if result == "win" and record["martingale_step"] else {"win": "wins", "loss": "losses", "draw": "draws"}.get(result, "unresolved")
-    # Keep the transaction on the single result node. A transaction on the
-    # channel root downloads the entire live/team tree on every result.
-    def commit_result(data):
-        existing_result = data if isinstance(data, dict) else {}
-        return existing_result if existing_result.get("posted_at") else record
-                    "pair_regime_stats"else recorreturn existing_result if existing_result.get("posted_at") else record
-                    "pair_regime_hour_stats",
-                    "market_setup_stats",
-    committed = await asyncio.to_thread(result_ref.transaction, commit_result)
-    if isinstance(committed, dict) and committed.get("posted_at") == record.get("posted_at"):
-        day_ref = delivery_root.child("daily").child(day_key)
-        def increment_day(day):
-            day = dict(day or {})
-            day[counter] = int(day.get(counter, 0) or 0) + 1
-            return day
-        await asyncio.to_thread(day_ref.transaction, increment_day)
+    _octopus_state["loaded"] = True
     _octopus_selector_extend_state()
     try:
         # Long-lived Shadow knowledge is preserved across execution versions.
         snap = _octopus_base_ref().child("snapshot").get() or {}
         if isinstance(snap, dict):
             for key in (
-                    "pair_regime_stats",
-                    "pair_regime_hour_stats",
-                    "market_setup_stats",
-        await asyncio.to_thread(day_ref.transaction, increment_day)
+                "model_stats", "family_stats", "pair_stats", "regime_stats", "hour_stats",
+                "pair_regime_stats", "pair_regime_hour_stats", "market_setup_stats",
+            ):
+                value = snap.get(key)
+                if isinstance(value, dict):
+                    _octopus_state[key] = value
+            recent = snap.get("recent") or {}
+            if isinstance(recent, dict):
+                _octopus_state["recent"] = {str(k): str(v)[-OCTOPUS_RECENT_MODEL_WINDOW:] for k, v in recent.items()}
+            recent_pr = snap.get("recent_pair_regime") or {}
+            if isinstance(recent_pr, dict):
+                _octopus_state["recent_pair_regime"] = {str(k): str(v)[-OCTOPUS_RECENT_MODEL_WINDOW:] for k, v in recent_pr.items()}
+            recent_ms = snap.get("recent_market_setup") or {}
+            if isinstance(recent_ms, dict):
+                _octopus_state["recent_market_setup"] = {str(k): str(v)[-OCTOPUS_RECENT_MODEL_WINDOW:] for k, v in recent_ms.items()}
+            meta = snap.get("meta") or {}
+            _octopus_state["total_observations"] = int(meta.get("total_observations", 0) or 0)
+            _octopus_state["total_pair_minutes"] = int(meta.get("total_pair_minutes", 0) or 0)
+
+        # Execution counters/lock are version-local. On first v1.28 deploy this node
+        # is empty, so counters genuinely start from zero. On a process restart,
         # v1.28 resumes its own telemetry and any still-valid execution lock.
         runtime = _octopus_runtime_ref().get() or {}
         if isinstance(runtime, dict) and str(runtime.get("engine") or "") == OCTOPUS_ENGINE_VERSION:
@@ -19119,7 +19117,8 @@ def _octopus_mode_detector_tick(now_ts: float, current_bucket: int, sec: float) 
 # The Telegram channel follows the same always-on Octopus PRE-ARM analysis as the
 # internal detector. It does not need a user's app/extension or a broker order.
 # Channel settings and the one outstanding signal survive Render restarts.
-OCTOPUS_AUTO_CHANNEL_SETTINGS_TTL_SECONDS = 15
+OCTOPUS_AUTO_CHANNEL_SETTINGS_TTL_SECONDS = 300
+OCTOPUS_TEAM_SETTINGS_TTL_SECONDS = 300
 OCTOPUS_AUTO_CHANNEL_RESULT_DELAY_SECONDS = 5
 OCTOPUS_AUTO_CHANNEL_CANDLE_GRACE_SECONDS = 180
 OCTOPUS_AUTO_CHANNEL_SCAN_FIRST_SECOND = 38.0
@@ -19219,9 +19218,12 @@ def _octopus_history_save_cache(symbols: list[str]) -> None:
                 payload[symbol] = rows
     if not payload:
         return
-    _octopus_history_cache_ref().transaction(
-        lambda current: _octopus_history_merge_cache(current, payload, now_ts)
-    )
+    # A transaction downloads the complete parent node before every write.
+    # The in-process candle store already contains the current checkpoint, so
+    # update each symbol directly and avoid repeatedly reading the whole cache.
+    updates = {"saved_at_epoch": now_ts}
+    updates.update({f"symbols/{symbol}": rows for symbol, rows in payload.items()})
+    _octopus_history_cache_ref().update(updates)
     _octopus_history_state["last_save_at"] = now_ts
 
 
@@ -19264,6 +19266,7 @@ async def octopus_history_job(context: ContextTypes.DEFAULT_TYPE):
 # A second Telegram destination for the SAME candidate and pending trade.
 # No additional scanner, strategy state, scheduler or copy execution command.
 OCTOPUS_TEAM_CHANNEL_ID_RAW = os.getenv("OCTOPUS_TEAM_CHANNEL_ID", "-1006008791839").strip()
+_octopus_mirror_settings_state = {"value": None, "at": 0.0}
 octopus_mirror_admin_keyboard = ReplyKeyboardMarkup([
     ["🟢 تشغيل الأخطبوط الثانية", "🔴 إيقاف الأخطبوط الثانية"],
     ["🔗 ربط قناة الأخطبوط الثانية", "🎯 حد الأخطبوط الثانية"],
@@ -19279,14 +19282,21 @@ def _octopus_mirror_ref():
 
 def _octopus_mirror_settings():
     # Fail closed for this destination only; never interrupt the live channel.
+    # The scheduler calls this frequently, so cache the small settings object.
+    now_ts = time_module.time()
+    cached = _octopus_mirror_settings_state.get("value")
+    if isinstance(cached, dict) and now_ts - float(_octopus_mirror_settings_state.get("at") or 0) < OCTOPUS_TEAM_SETTINGS_TTL_SECONDS:
+        return dict(cached)
     try:
         data = _octopus_mirror_ref().child("settings").get() or {}
-        return {"enabled": bool(data.get("enabled", False)),
-                "channel_id": str(data.get("channel_id") or OCTOPUS_TEAM_CHANNEL_ID_RAW).strip(),
-                "daily_limit": max(0, int(data.get("daily_limit", 0) or 0))}
+        result = {"enabled": bool(data.get("enabled", False)),
+                  "channel_id": str(data.get("channel_id") or OCTOPUS_TEAM_CHANNEL_ID_RAW).strip(),
+                  "daily_limit": max(0, int(data.get("daily_limit", 0) or 0))}
+        _octopus_mirror_settings_state.update(value=result, at=now_ts)
+        return dict(result)
     except Exception:
         logger.exception("Octopus mirror settings unavailable")
-        return {"enabled": False, "channel_id": "", "daily_limit": 0}
+        return dict(cached) if isinstance(cached, dict) else {"enabled": False, "channel_id": "", "daily_limit": 0}
 
 
 def _octopus_mirror_set(name, value):
@@ -19308,6 +19318,7 @@ def _octopus_mirror_set(name, value):
         else:
             return False
         _octopus_mirror_ref().child("settings").update({name: value, "updated_at": now_iso()})
+        _octopus_mirror_settings_state.update(value=None, at=0.0)
         return True
     except Exception:
         logger.exception("Octopus mirror setting failed")
@@ -19324,9 +19335,10 @@ def _octopus_channel_targets(settings, day_key):
             chat = chat or cfg.get("channel_id")
             if not cfg.get("enabled") or not chat or any(str(t["channel_id"]) == str(chat) for t in targets):
                 continue
-            day = root.child("daily").child(day_key).get() or {}
-            if cfg["daily_limit"] and int(day.get("signals", 0) or 0) >= cfg["daily_limit"]:
-                continue
+            if cfg["daily_limit"]:
+                day = root.child("daily").child(day_key).get() or {}
+                if int(day.get("signals", 0) or 0) >= cfg["daily_limit"]:
+                    continue
             targets.append({"key": key, "channel_id": chat})
         except Exception:
             logger.exception("Octopus destination unavailable: %s", key)
