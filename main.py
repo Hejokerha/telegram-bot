@@ -19489,19 +19489,22 @@ async def _octopus_auto_channel_finish(context: ContextTypes.DEFAULT_TYPE, trade
             delivery_root = _octopus_delivery_ref(destination["key"])
             day_key = _octopus_auto_channel_day_key(trade["entry_bucket"])
             counter = "mg_wins" if result == "win" and record["martingale_step"] else {"win": "wins", "loss": "losses", "draw": "draws"}.get(result, "unresolved")
-            # Atomic result + daily count: retry cannot increment twice.
-            def commit(data):
-                data = dict(data or {})
-                results = dict(data.get("results") or {})
-                if not (results.get(str(trade["entry_bucket"])) or {}).get("posted_at"):
-                    results[str(trade["entry_bucket"])] = record
-                    daily = dict(data.get("daily") or {})
-                    day = dict(daily.get(day_key) or {})
+            # Keep transactions on the leaf nodes. A transaction on the
+            # delivery root downloads the entire live/team tree on every result.
+            def commit_result(data):
+                existing_result = data if isinstance(data, dict) else {}
+                return existing_result if existing_result.get("posted_at") else record
+
+            committed = await asyncio.to_thread(result_ref.transaction, commit_result)
+            if isinstance(committed, dict) and committed.get("posted_at") == record.get("posted_at"):
+                day_ref = delivery_root.child("daily").child(day_key)
+
+                def increment_day(day):
+                    day = dict(day or {})
                     day[counter] = int(day.get(counter, 0) or 0) + 1
-                    daily[day_key] = day
-                    data.update(results=results, daily=daily)
-                return data
-            await asyncio.to_thread(delivery_root.transaction, commit)
+                    return day
+
+                await asyncio.to_thread(day_ref.transaction, increment_day)
             if destination["key"] == "live":
                 _octopus_auto_channel_state["last_result"] = record
         except Exception as exc:
